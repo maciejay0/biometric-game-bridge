@@ -1,0 +1,5 @@
+# 本地模型和录制数据不进仓库
+models/*.onnx
+recordings/
+node_modules/
+.DS_Store

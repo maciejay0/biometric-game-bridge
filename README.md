@@ -1,132 +1,139 @@
-# Bio-Feedback Game Bridge (v3.0)
+# Bio-Feedback Game Bridge (v4)
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Backend](https://img.shields.io/badge/Backend-Node.js%20%7C%20WebSocket-green)
-![Frontend](https://img.shields.io/badge/Frontend-MediaPipe%20%7C%20Vanilla%20JS-orange)
-![Algorithm](https://img.shields.io/badge/Algorithm-One%20Euro%20Filter%20%7C%20FACS-red)
+![Frontend](https://img.shields.io/badge/Frontend-MediaPipe%20%7C%20ONNX%20Runtime%20Web%20(WebGPU)-orange)
+![Signals](https://img.shields.io/badge/Signals-Emotion%20%7C%20V%2FA%20%7C%20rPPG%20%7C%20Gaze%20%7C%20Blink-red)
 
-**[English](#-english-introduction) | [中文说明](#-中文介绍)**
+**[中文](#中文) | [English](#english)**
 
 ![Demo Screenshot](./demo.png)
 
 ---
 
-<div id="english-introduction"></div>
+<div id="中文"></div>
 
-## 📖 Introduction
+## 简介
 
-**Bio-Feedback Game Bridge** is a real-time **Affective Computing Architecture** designed to bridge Web-based computer vision with game engines (Godot/Unity/Unreal).
+浏览器只用一个普通摄像头，实时提取玩家的**情绪、愉悦度/唤醒度、心率、头部姿态、视线和眨眼**，通过 WebSocket 推给 Godot / Unity / Unreal 等游戏引擎，用于情绪驱动的玩法。所有推理都在本机浏览器里完成，视频不出本机。
 
-This project decouples heavy AI inference from the game loop by using the browser as an edge computing sensor. It captures granular facial micro-expressions using **MediaPipe**, stabilizes signals via a custom **One Euro Filter**, maps them to **FACS (Facial Action Coding System)**, and broadcasts emotional vectors through a low-latency **WebSocket Relay Server**.
+### v4 新增
 
-> **Core Value:** Enables "Emotion-driven Gameplay" mechanics where game environments react dynamically to the player's real-world facial expressions (Joy, Anger, Fear, Sadness).
+| 信号 | 方法 | 说明 |
+|---|---|---|
+| 情绪 8 类 + valence/arousal | HSEmotion `enet_b0_8_va_mtl`（EfficientNet-B0 多任务，AffectNet 训练）| ONNX Runtime Web，优先 **WebGPU**，不支持时回退 WASM；在 **Web Worker** 里跑，约 10 Hz，不阻塞主循环 |
+| 心率 | **POS** rPPG（Wang et al., 2017）+ 零相位带通 + 频谱峰值 + SNR 质量判定 | 额头、两颊三块 ROI；带运动伪影判别 |
+| 头部姿态 | MediaPipe 面部变换矩阵 → yaw/pitch/roll | |
+| 视线 | 虹膜中心相对眼角/眼睑的位置 | 眼内视线，不是屏幕注视点 |
+| 眨眼 | blendshape 滞回检测 → 眨眼率、PERCLOS | |
+| 瞬态 AU 事件 | 相对个人基线的上升 + 持续时间 < 500 ms | 替代 v3 的"逐帧变化 > 0.15"规则 |
 
-## 🏗 Architecture
+其他改动：
+
+- MediaPipe Tasks Vision 升级到 1.4.0；用 `requestVideoFrameCallback` 按真实摄像头帧处理（rPPG 需要准确时间戳）。
+- **中性基线校准**：按 `C` 键或游戏端发命令，3 秒内采集个人的中性 AU、头姿、视线作为零点。
+- 服务器同时托管前端（ES module 和 Worker 不能用 `file://` 打开），区分 `sensor` / `game` 角色，游戏端可以反向发命令；带心跳、背压丢帧、`--record` 录制 JSONL。
+- 协议 v2 见 [docs/PROTOCOL.md](docs/PROTOCOL.md)，保留了 v3 的 `joy_value` / `anger_value` / `is_micro_expression` 字段。
+- 加了单元测试和服务器端到端测试（`npm test`）。
+
+## 架构
 
 ```mermaid
 graph LR
-    A[Web Client / Edge] -->|Face Mesh & FACS| B(Signal Processing)
-    B -->|One Euro Filter| C{JSON Payload}
-    C -->|WebSocket Stream| D[Node.js Relay Server]
-    D -->|Broadcast| E[Godot / Unity Client]
-    D -->|Broadcast| F[Data Dashboard]
+    CAM[Webcam] --> MP[MediaPipe FaceLandmarker<br/>478 点 + 52 blendshapes + 变换矩阵]
+    MP --> AU[AU 代理 + One Euro + 瞬态事件]
+    MP --> OC[头姿 / 视线 / 眨眼]
+    MP --> ROI[ROI 取色] --> RPPG[POS rPPG → 心率]
+    MP --> CROP[人脸裁剪] --> W[Web Worker<br/>ONNX Runtime WebGPU<br/>HSEmotion] --> EMO[8 类 + V/A]
+    AU & OC & RPPG & EMO --> TX[WebSocket ?role=sensor]
+    TX --> S[Node.js 中继]
+    S --> G[Godot / Unity ?role=game]
+    G -. cmd: calibrate .-> S
 ```
 
-* **Sensing Layer (Frontend):** Extracts 478 face landmarks & 52 blendshapes @ 60fps using MediaPipe WebAssembly.
-* **Processing Layer (Algorithm):**
-    * **One Euro Filter:** Minimizes jitter while maintaining high responsiveness for micro-movements.
-    * **Dynamics Detection:** Calculates velocity of emotion vectors to detect transient micro-expressions (<200ms).
-    * **FACS Mapping:** Semantic mapping of AUs (e.g., True Joy = AU6 Cheek Squint + AU12 Lip Corner Puller).
-* **Transport Layer (Backend):** Built on raw `ws` protocol (RFC 6455) to ensure cross-platform compatibility with C++, Python, and GDScript.
+## 快速开始
 
-## 🚀 Technical Highlights
-
-* **Custom Signal Processing:** Implemented the **One Euro Filter** algorithm manually (instead of using libraries) to solve the "jitter vs. lag" trade-off in real-time tracking.
-* **Psychological Modeling:** Logic derived from **Paul Ekman’s research**. Distinguishes "Duchenne Smile" (True Joy) from social smiles by tracking Orbicularis Oculi muscle activation (AU6).
-* **Architecture Optimization:** Migrated from Socket.io to **Native WebSockets** to support heterogeneous clients (Game Engines) that do not support Socket.io wrappers.
-
-## 🛠️ Quick Start
-
-### Prerequisites
-* Node.js (v14+)
-* Webcam
-
-### 1. Start the Backend Relay
+需要 Node.js 18+、摄像头、Chrome 或 Edge（WebGPU 需 Chrome 113+）。
 
 ```bash
 cd emotion-server
 npm install
-node server.js
-# Server starts at ws://localhost:3000
+npm run fetch-models   # 下载情绪模型（约 16 MB）到 models/，带 SHA-256 校验；不下载会从 CDN 加载
+npm start              # 或 npm run record：同时把数据录成 JSONL
 ```
 
-### 2. Start the Sensing Client
+然后用浏览器打开 **http://localhost:3000/**（不要双击 index.html）。
 
-Simply open `index.html` in a modern browser (Chrome/Edge).
+游戏端连接 `ws://127.0.0.1:3000/?role=game`，消息格式和 Godot 示例见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
 
-> **Note:** Ensure the backend is running *first* to establish the socket connection.
+使用建议：正脸、光照均匀、不要逆光；开始后按 `C` 做一次中性校准；心率需要保持基本静止约 10 秒才出读数。
+
+## 目录结构
+
+```
+index.html               HUD 页面
+src/
+  main.js                主循环：每个摄像头帧 → 各模块 → 发送
+  config.js              版本号、模型地址、所有可调参数
+  emotion.js             人脸裁剪、限频提交、结果平滑
+  emotion-worker.js      Worker 内的 ONNX 推理（预处理与 EmotiEffLib 一致）
+  rppg.js                POS、带通、FFT 心率、ROI 取色
+  ocular.js              头姿、视线、眨眼、运动量
+  facs.js                AU 代理、规则后备、瞬态事件检测
+  one-euro.js            One Euro Filter、时间常数 EMA
+  transport.js           自动重连、限频、丢帧策略
+  hud.js                 显示
+emotion-server/server.js 静态托管 + WebSocket 中继
+scripts/fetch-models.mjs 模型下载与校验
+tests/                   node:test 测试
+docs/PROTOCOL.md         消息协议
+```
+
+## 测试
+
+```bash
+cd emotion-server && npm test
+```
+
+覆盖：合成信号下的 rPPG 精度（55–128 BPM 误差 < 3 BPM）、噪声/运动拒识、One Euro、瞬态事件、眨眼率、欧拉角还原、服务器路由与静态文件访问控制。另外手动验证过：Worker 里的 JS 预处理 + 推理和 Python 参考实现输出一致；整条前端在无头 Chrome + 假摄像头下能跑通（MediaPipe 用替身）。
+
+## 局限（请务必读）
+
+- **没有在真实人脸 + 真实 MediaPipe 上做过精度评估**。rPPG 只在合成信号上测过；真实场景下的心率误差取决于光照、肤色、压缩和运动，需要用接触式心率带对照测一次。
+- rPPG 对周期性的画面或光源闪烁会给出错误但 SNR 很高的读数（在测试用的假摄像头上就出现过）。
+- 情绪模型是单帧外观分类，AffectNet 偏"明显"表情；"情绪概率"≠ 玩家真实感受。
+- 瞬态 AU 事件是候选微表情，不是经过标注验证的微表情检测。
+- 头姿正负方向、ROI 位置、视线在不同摄像头上需要实测确认。
+- 不是医疗设备。
+
+## 致谢与许可
+
+- 本项目：MIT
+- 情绪模型：[HSEmotion / EmotiEffLib](https://github.com/HSE-asavchenko/face-emotion-recognition)，Andrey Savchenko，Apache-2.0（模型不随仓库分发，由脚本下载）
+- [MediaPipe](https://github.com/google-ai-edge/mediapipe)：Apache-2.0
+- [ONNX Runtime Web](https://github.com/microsoft/onnxruntime)：MIT
+
+### 参考文献
+
+- Wang, W., den Brinker, A. C., Stuijk, S., & de Haan, G. (2017). Algorithmic principles of remote PPG. *IEEE TBME*, 64(7).
+- de Haan, G., & Jeanne, V. (2013). Robust pulse rate from chrominance-based rPPG. *IEEE TBME*, 60(10).
+- Savchenko, A. V. (2023). Facial expression recognition with adaptive frame rate based on multiple testing correction. *ICML*.
+- Casiez, G., Roussel, N., & Vogel, D. (2012). 1€ Filter. *CHI*.
+- Ekman, P., & Friesen, W. V. (1978). *Facial Action Coding System*.
 
 ---
 
-<div id="中文介绍"></div>
+<div id="english"></div>
 
-## 📖 中文介绍
+## English
 
-**Bio-Feedback Game Bridge** 是一个实时的情感计算架构，旨在打通 Web 端计算机视觉模型与主流游戏引擎（Godot/Unity）之间的通信壁垒。
+**Bio-Feedback Game Bridge** turns an ordinary webcam into a real-time affective sensor for games. Everything runs locally in the browser; frames never leave the machine.
 
-该项目将繁重的 AI 推理任务从游戏主循环中解耦，利用浏览器作为边缘计算传感器。系统通过 **MediaPipe** 捕捉高精度的面部微表情，使用自定义的 **One Euro Filter（一欧元滤波器）** 进行信号平滑，基于 **FACS（面部动作编码系统）** 进行语义映射，最终通过低延迟的 **WebSocket 中继服务器** 广播情绪向量。
+**v4 signals:** 8-class emotion + valence/arousal (HSEmotion EfficientNet-B0 via ONNX Runtime Web, WebGPU with WASM fallback, inside a Web Worker), heart rate via the POS rPPG algorithm, head pose from MediaPipe's facial transformation matrix, iris-based eye-in-head gaze, blink rate and PERCLOS, and transient AU events (< 500 ms rise-and-return relative to a personal baseline).
 
-> **核心价值：** 实现了“情绪驱动游戏（Emotion-driven Gameplay）”的原型，使游戏环境能够根据玩家的真实面部情绪（开心、愤怒、恐惧、悲伤）做出动态反应。
+**Run:** `cd emotion-server && npm install && npm run fetch-models && npm start`, then open http://localhost:3000/. Game clients connect to `ws://127.0.0.1:3000/?role=game`. See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the message format (v3 fields are kept for backward compatibility).
 
-## 🏗 系统架构
-
-```mermaid
-graph LR
-    A[Web Client / Edge] -->|Face Mesh & FACS| B(Signal Processing)
-    B -->|One Euro Filter| C{JSON Payload}
-    C -->|WebSocket Stream| D[Node.js Relay Server]
-    D -->|Broadcast| E[Godot / Unity Client]
-    D -->|Broadcast| F[Data Dashboard]
-```
-
-* **感知层 (前端):** 基于 MediaPipe WebAssembly 技术，以 60fps 的帧率实时提取 478 个面部特征点和 52 个 Blendshapes 系数。
-* **处理层 (算法):**
-    * **一欧元滤波 (One Euro Filter):** 手动实现该滤波算法，在消除原始信号抖动的同时，保持对快速动作的低延迟响应。
-    * **动力学检测:** 计算情绪向量的一阶导数（速度），用于捕捉持续时间小于 200ms 的瞬态微表情。
-    * **FACS 映射:** 基于心理学定义的 AU（动作单元）组合逻辑，例如：`真笑 (Joy) = AU6 (眼轮匝肌) + AU12 (颧大肌)`。
-* **传输层 (后端):** 基于原生 `ws` 协议 (RFC 6455) 构建，确保能与 C++、Python 和 GDScript (Godot) 等异构客户端无缝通信。
-
-## 🚀 技术亮点 (Key Features)
-
-* **信号处理算法:** 深入底层实现了 **One Euro Filter**，而非直接调用第三方库，有效解决了实时追踪中“抖动”与“延迟”不可兼得的数学难题。
-* **计算心理学应用:** 引入保罗·艾克曼（Paul Ekman）的研究成果，通过检测眼部肌肉（AU6）的激活程度，在代码层面实现了对“杜兴式微笑（真笑）”与“假笑”的区分。
-* **协议兼容性优化:** 完成了从 Socket.io 到 **原生 WebSocket** 的架构迁移，解决了游戏引擎客户端无法解析 Socket.io 封装包的问题，实现了真正的跨平台互联。
-
-## 🛠️ 快速开始
-
-### 环境要求
-* Node.js (v14 或更高版本)
-* 摄像头设备
-
-### 1. 启动后端中继
-
-```bash
-cd emotion-server
-npm install
-node server.js
-# 服务器将启动在 ws://localhost:3000
-```
-
-### 2. 启动感知客户端
-
-直接在现代浏览器（Chrome/Edge）中打开 `index.html` 文件。
-
-> **注意：** 请确保后端服务器已启动，否则无法建立 WebSocket 连接。
-
-## 📂 目录结构
-
-* `/emotion-server`: Node.js WebSocket 广播中心（事件驱动架构）。
-* `index.html`: 包含 AI 推理核心、Canvas 渲染引擎以及 FACS 映射逻辑的前端入口。
+**Limitations:** rPPG has only been validated on synthetic signals; accuracy on real faces still needs a reference (e.g., a chest strap). Emotion probabilities are frame-level appearance estimates, not felt emotion. Not a medical device.
 
 ---
 Created by Qiheng Yan
