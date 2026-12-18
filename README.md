@@ -9,6 +9,8 @@
 
 ![Demo Screenshot](./demo.png)
 
+<sub>v4 HUD preview rendered with a simulated face input (synthetic face mesh and a test video with a 72 BPM colour pulse; the heart rate shown was computed by the actual rPPG pipeline). 界面预览使用模拟人脸输入生成（合成面部网格 + 带 72 BPM 颜色脉动的测试视频，图中心率由实际 rPPG 流程计算得出）。</sub>
+
 ---
 
 <div id="english-introduction"></div>
